@@ -1,0 +1,25 @@
+# /etc/systemd/system/port-ip-manager.service
+[Unit]
+Description=Port/IP Firewall Manager (GET API)
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=root
+Group=root
+
+# 所有业务配置集中在 env 文件里，unit 只负责结构。
+EnvironmentFile=/etc/port-ip-manager.env
+
+# 项目固定安装在 /opt/port-ip-manager。
+ExecStart=/usr/bin/python3 /opt/port-ip-manager/port_ip_manager.py
+Restart=always
+RestartSec=3
+
+# UFW 需要 root 权限修改防火墙规则。
+# 不在此处启用 ProtectSystem=full 等可能阻止 UFW 修改配置的沙箱选项。
+
+[Install]
+WantedBy=multi-user.target
