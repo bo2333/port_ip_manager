@@ -103,11 +103,13 @@ if [[ "${PLATFORM}" == "ubuntu" ]]; then
     fi
 fi
 
-# Copy application code. The service unit's ExecStart path is intentionally
-# preserved: main.py is installed under the filename port_ip_manager.py.
+# Copy application code.
+# Keep the entry-point filename identical to the systemd unit:
+#   ExecStart=/usr/bin/python3 /opt/port-ip-manager/main.py
+# Do not rename main.py; the service unit and installed file must agree.
 install -d -m 0755 "${INSTALL_DIR}"
 install -d -m 0755 "${INSTALL_DIR}/core" "${INSTALL_DIR}/adapters"
-install -m 0644 "${PROJECT_DIR}/main.py" "${INSTALL_DIR}/port_ip_manager.py"
+install -m 0644 "${PROJECT_DIR}/main.py" "${INSTALL_DIR}/main.py"
 cp -a "${PROJECT_DIR}/core/." "${INSTALL_DIR}/core/"
 cp -a "${PROJECT_DIR}/adapters/." "${INSTALL_DIR}/adapters/"
 find "${INSTALL_DIR}" -type d -exec chmod 0755 {} +
@@ -128,8 +130,17 @@ fi
 if [[ ! -e "${UNIT_FILE}" ]]; then
     install -m 0644 "${PROJECT_DIR}/service/port-ip-manager.def.service" "${UNIT_FILE}"
     log "Installed systemd unit: ${UNIT_FILE}"
+elif cmp -s "${PROJECT_DIR}/service/port-ip-manager.def.service" "${UNIT_FILE}"; then
+    log "Existing systemd unit already matches the project template."
+elif [[ "${PIM_UPDATE_SYSTEMD_UNIT:-0}" == "1" ]]; then
+    # Updating an existing unit is opt-in so local administrator changes are
+    # never silently overwritten during a normal installation or upgrade.
+    install -m 0644 "${PROJECT_DIR}/service/port-ip-manager.def.service" "${UNIT_FILE}"
+    log "Updated systemd unit from the project template: ${UNIT_FILE}"
 else
-    warn "Keeping existing ${UNIT_FILE}; it was not overwritten."
+    warn "Keeping existing ${UNIT_FILE}; it differs from the project template."
+    warn "To intentionally install the updated template, run:"
+    warn "  PIM_UPDATE_SYSTEMD_UNIT=1 bash ${PROJECT_DIR}/install.sh"
 fi
 
 install -d -m 0750 /var/lib/port-ip-manager
