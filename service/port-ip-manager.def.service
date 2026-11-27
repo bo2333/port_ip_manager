@@ -14,7 +14,7 @@ Group=root
 EnvironmentFile=/etc/port-ip-manager.env
 
 # 项目固定安装在 /opt/port-ip-manager。
-ExecStart=/usr/bin/python3 /opt/port-ip-manager/port_ip_manager.py
+ExecStart=/usr/bin/python3 /opt/port-ip-manager/main.py
 Restart=always
 RestartSec=3
 
