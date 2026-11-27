@@ -173,6 +173,13 @@ sudo systemctl start port-ip-manager.service
 sudo journalctl -u port-ip-manager.service -f
 ```
 
+### 修改服务相头后
+- 如：/etc/port-ip-manager.env 中的字段名 端口
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart port-ip-manager.service
+```
+
 应用日志位置由 `PIM_LOG_FILE` 决定。
 
 ## 8. 更新
