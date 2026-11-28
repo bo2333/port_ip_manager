@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import json
 
 from adapters.common import CommandRunner, DockerDiscovery, DockerRuleLedger, FirewallError
 
