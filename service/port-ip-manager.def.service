@@ -1,7 +1,8 @@
 # /etc/systemd/system/port-ip-manager.service
 [Unit]
 Description=Port/IP Firewall Manager (GET API)
-After=network.target
+After=network.target docker.service
+PartOf=docker.service
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -18,8 +19,9 @@ ExecStart=/usr/bin/python3 /opt/port-ip-manager/main.py
 Restart=always
 RestartSec=3
 
-# UFW 需要 root 权限修改防火墙规则。
-# 不在此处启用 ProtectSystem=full 等可能阻止 UFW 修改配置的沙箱选项。
+# UFW 与 iptables/ip6tables 需要 root 权限修改防火墙规则。
+# Docker 重启时本服务会随之重启，并在监听 HTTP 前恢复自己的 DOCKER-USER 规则。
+# 不在此处启用 ProtectSystem=full 等可能阻止防火墙修改配置的沙箱选项。
 
 [Install]
 WantedBy=multi-user.target

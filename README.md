@@ -20,7 +20,7 @@ port-ip-manager/
 ├── adapters/
 │   ├── common.py                   # 命令执行、Docker inspect、规则账本
 │   ├── factory.py                  # 平台适配器选择
-│   ├── ubuntu/adapter.py           # Ubuntu UFW / ufw-docker 集成
+│   ├── ubuntu/adapter.py           # Ubuntu UFW 主机规则 / DOCKER-USER 容器规则
 │   └── centos/adapter.py           # CentOS firewalld / DOCKER-USER
 └── tests/
     └── test_core.py                # 离线核心逻辑测试
@@ -32,7 +32,7 @@ port-ip-manager/
 
 | 平台 | 主机防火墙 | Docker 规则 | 说明 |
 |---|---|---|---|
-| Ubuntu 22.04 / 24.04 / 26.04+ | UFW | UFW routed rules + ufw-docker 集成 | 需安装 Docker CLI 和 `ufw-docker`；服务不调用 `ufw-docker allow`，避免其默认 `from any` 规则破坏来源 IP 限制 |
+| Ubuntu 22.04 / 24.04 / 26.04+ | UFW（主机端口） | iptables/ip6tables `DOCKER-USER`（Docker 端口） | Docker 必须使用创建 `DOCKER-USER` 链的 iptables 兼容转发模式；不依赖 ufw-docker |
 | CentOS 9 / 10 | firewalld rich rules | iptables/ip6tables `DOCKER-USER` | Docker 必须使用创建 `DOCKER-USER` 链的 iptables 转发模式 |
 
 不支持的发行版或版本会在启动/安装阶段明确报错，不会自动套用相近发行版的规则。
@@ -47,9 +47,9 @@ sudo bash install.sh
 
 1. 检测 Ubuntu 22/24/26+ 或 CentOS 9/10。
 2. 安装 Python 3 和对应防火墙工具。
-3. Ubuntu 配置了非空 `PIM_DOCKER_PORTS` 时，检查/安装上游 `ufw-docker` 命令。
+3. Ubuntu 配置了非空 `PIM_DOCKER_PORTS` 时，Docker 适配器直接使用 Docker 创建的 `DOCKER-USER` 链，不安装第三方 UFW 集成脚本。
 4. 将 Python 服务安装到 `/opt/port-ip-manager/`。
-5. 将 `main.py` 安装为 `port_ip_manager.py`，与原 service 文件中的 `ExecStart` 保持一致。
+5. 将 `main.py` 原名安装到 `/opt/port-ip-manager/main.py`，与 service 文件中的 `ExecStart` 保持一致。
 6. 首次安装时复制 env 和 service 模板；若目标文件已存在，则保留现有文件，不覆盖。
 7. 注册并启动 `port-ip-manager.service`。
 
@@ -57,7 +57,7 @@ sudo bash install.sh
 
 安装器不会执行 `ufw reset`、不会清空 iptables/nftables 规则、不会关闭 Docker iptables 管理，也不会自动启用 UFW。UFW 若处于 inactive 状态，安装器会提示管理员先放行 SSH 端口和 API 监听端口，再手动启用。
 
-`ufw-docker install` 会修改 UFW 的 `after.rules` / `after6.rules` 集成文件。安装器在执行这一步前会提示并要求确认；非交互环境可显式设置 `PIM_INSTALL_UFW_DOCKER=1`。该操作由上游脚本执行，不会被本项目静默替代。
+Ubuntu Docker 规则直接使用 Docker 创建的 `DOCKER-USER` 链。安装器不会安装或调用 `ufw-docker`，也不会修改 UFW 的 `after.rules` / `after6.rules`。
 
 ## 4. 配置
 
@@ -153,15 +153,15 @@ GET /?pas=YOUR_PASSWORD&port=443&act=del&cntr=web
 
 宿主机规则使用 UFW `allow from <source> to any port <port>`。删除时只匹配目标端口、方向 IN、动作 ALLOW 且来源是单一具体 IP 的规则；`Anywhere`、`Anywhere (v6)`、端口范围以及非 IP 来源规则均保留。
 
-Docker 规则使用 `ufw route allow proto ... from <source> to <container_ip> port <container_internal_port>`。服务先执行 `ufw-docker check`，确认 Docker/UFW 转发集成存在。不会调用上游 `ufw-docker allow`，因为上游该命令默认创建 `from any` 的转发规则，不符合本项目的来源 IP 管理语义。
+Ubuntu Docker 规则使用 `iptables` / `ip6tables` 的 `DOCKER-USER` 链。对每个容器 IP、内部端口和协议，服务先安装来源 IP 精确匹配的 `ACCEPT`，再安装目标容器端口的 `DROP` 兜底规则。允许规则位于对应 DROP 规则之前；删除来源 IP 时只删除该来源的 ACCEPT，保留 DROP，因此删除最后一个来源后端口会关闭，而不会落入 Docker 自带的宽泛 ACCEPT。
 
-Docker 规则的精确删除参数保存在 `/var/lib/port-ip-manager/docker-rules.json`。该账本仅记录本服务创建的规则，不记录密码或认证失败信息；使用原子替换写入。即使容器重建导致 IP 改变，也会按容器名找到旧账本记录并删除旧规则。
+Docker 规则的精确参数保存在 `/var/lib/port-ip-manager/docker-rules.json`。账本区分来源 ACCEPT 和端口 DROP guard；删除时先确认 guard 存在，再删除允许规则，验证内核规则确实消失后才更新账本。账本仅记录本服务创建的规则，不记录密码或认证失败信息；使用原子替换写入。
 
 ### CentOS
 
 宿主机规则通过当前 firewalld 默认 zone 添加来源地址 rich rules，分别管理 TCP 和 UDP。删除时只删除当前默认 zone 中来源是具体 IP、目标端口匹配且动作是 accept 的 rich rules。
 
-Docker 规则写入 `DOCKER-USER` 链，按来源 IP、容器 IP、容器内部端口和协议精确匹配。若 Docker 没有创建 `DOCKER-USER` 链，服务会拒绝操作，不会自行创建链或改写 Docker/firewalld 总体策略。
+Ubuntu 与 CentOS 的 Docker 规则均写入 `DOCKER-USER` 链，按来源 IP、容器 IP、容器内部端口和协议精确匹配。Ubuntu 还会为 IPv6 docker-proxy 发布端口在 `ip6tables INPUT` 中安装来源允许与端口拒绝规则，避免 IPv6 代理路径绕过 `DOCKER-USER`。若 Docker 没有创建 `DOCKER-USER` 链，服务会拒绝操作，不会自行创建链或改写 Docker 总体策略。
 
 ## 7. 服务管理
 
@@ -173,11 +173,10 @@ sudo systemctl start port-ip-manager.service
 sudo journalctl -u port-ip-manager.service -f
 ```
 
-### 修改服务相头后
-- 如：/etc/port-ip-manager.env 中的字段名 端口
+若需要将项目中的 service 模板更新到已安装的 systemd unit（默认不会覆盖管理员现有修改），可执行：
+
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl restart port-ip-manager.service
+PIM_UPDATE_SYSTEMD_UNIT=1 bash install.sh
 ```
 
 应用日志位置由 `PIM_LOG_FILE` 决定。
@@ -203,9 +202,9 @@ python3 -m compileall -q main.py core adapters
 
 ## 10. 已知边界与运维注意事项
 
-1. Ubuntu Docker 适配依赖 `ufw-docker` 转发集成。上游 `ufw-docker allow` 的默认 `from any` 语义不适合本项目，因此服务只用其 `check` 验证集成，不通过它添加通配规则。
+1. Ubuntu Docker 适配直接使用 `DOCKER-USER` 链，不依赖 `ufw-docker`。每个受管理的容器内部端口都会有 DROP guard；删除最后一个来源 IP 后，该端口对未列入白名单的来源关闭。
 2. CentOS Docker 适配要求 Docker 使用 iptables 兼容链并存在 `DOCKER-USER`。如果使用 Docker 原生 nftables 后端且没有该链，Docker 操作将失败关闭；不会猜测其他链名。
 3. Docker 规则账本记录本服务创建的精确规则。手工删除账本文件会失去自动定位旧规则的依据；不要手动编辑该文件。
-4. Docker 守护进程重启可能重建 `DOCKER-USER` 链内容。若 Docker 规则消失，应通过 API 重新添加对应来源 IP 规则。
-5. 本服务不会自动启用 UFW，也不会代替管理员建立默认拒绝策略。添加来源 IP 规则本身不等于把该端口变成“仅允许此 IP”；端口原有的 Anywhere 放行规则仍然有效。若目标是严格白名单，必须先由管理员确认并调整该端口的默认规则。
+4. Docker 守护进程重启时 systemd 会重启本服务；服务启动时根据账本先恢复 DROP guard，再恢复来源 ACCEPT。请使用项目更新后的 systemd unit；已有 unit 需要显式更新。
+5. 本服务不会自动启用 UFW，也不会清理管理员手工创建的规则。Docker 管理端口的 DROP guard 只作用于指定容器 IP、内部端口和协议；宿主机端口 UFW 规则仍由管理员独立管理。
 6. API 使用 GET 参数传递密码是既有接口约定，存在 URL 暴露风险。当前版本已避免应用日志记录完整请求路径，但无法控制浏览器历史、反向代理、负载均衡器或客户端日志。

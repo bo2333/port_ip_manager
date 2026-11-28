@@ -4,6 +4,7 @@
 import unittest
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import Mock
 
 from adapters.common import CommandRunner, DockerDiscovery
@@ -123,6 +124,104 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(CentOSAdapter._rule_source_port(
             'rule family="ipv4" source address="192.0.2.0/24" port port="22" protocol="tcp" accept'),
             (None, None, None))
+
+
+class FakeIptablesRunner:
+    """Small in-memory iptables model for adapter tests; no host rules touched."""
+    def __init__(self, inspect_payload):
+        self.inspect_payload = inspect_payload
+        self.rules = {("iptables", "DOCKER-USER"): [],
+                      ("ip6tables", "DOCKER-USER"): [],
+                      ("ip6tables", "INPUT"): []}
+        self.calls = []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append(list(command))
+        binary = command[0]
+        if command[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.inspect_payload), "")
+        if len(command) >= 3 and command[1] == "-S":
+            return subprocess.CompletedProcess(command, 0, "", "")
+        if len(command) >= 4 and command[1] in {"-C", "-I", "-D"}:
+            operation, chain = command[1], command[2]
+            if operation == "-I":
+                specification = tuple(command[4:])
+                self.rules.setdefault((binary, chain), []).insert(0, specification)
+                return subprocess.CompletedProcess(command, 0, "", "")
+            specification = tuple(command[3:])
+            current = self.rules.setdefault((binary, chain), [])
+            if operation == "-C":
+                return subprocess.CompletedProcess(command, 0 if specification in current else 1, "", "")
+            if operation == "-D":
+                try:
+                    current.remove(specification)
+                    return subprocess.CompletedProcess(command, 0, "", "")
+                except ValueError:
+                    return subprocess.CompletedProcess(command, 1, "", "missing")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+
+class UbuntuDockerFirewallTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.payload = [{
+            "Id": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "Name": "/x-ui",
+            "NetworkSettings": {
+                "Networks": {"bridge": {"IPAddress": "172.17.0.3", "GlobalIPv6Address": ""}},
+                "Ports": {"2053/tcp": [
+                    {"HostIp": "0.0.0.0", "HostPort": "8080"},
+                    {"HostIp": "::", "HostPort": "8080"},
+                ]},
+            },
+        }]
+        self.runner = FakeIptablesRunner(self.payload)
+        cfg = type("Cfg", (), {"command_timeout": 5,
+                               "state_file": str(Path(self.tempdir.name) / "docker-rules.json")})()
+        self.adapter = UbuntuAdapter(cfg, runner=self.runner)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def test_add_then_delete_removes_allow_but_retains_deny_guards(self):
+        self.adapter.add_docker("x-ui", 2053, "59.39.212.56")
+        ipv4_rules = self.runner.rules[("iptables", "DOCKER-USER")]
+        self.assertTrue(any("ACCEPT" in rule for rule in ipv4_rules))
+        self.assertTrue(any("DROP" in rule for rule in ipv4_rules))
+        self.assertLess(next(i for i, rule in enumerate(ipv4_rules) if "ACCEPT" in rule),
+                        next(i for i, rule in enumerate(ipv4_rules) if "DROP" in rule))
+        ipv6_input = self.runner.rules[("ip6tables", "INPUT")]
+        self.assertTrue(any("DROP" in rule and "8080" in rule for rule in ipv6_input))
+
+        deleted = self.adapter.delete_docker("x-ui", 2053, "59.39.212.56")
+        self.assertGreaterEqual(deleted, 1)
+        ipv4_rules = self.runner.rules[("iptables", "DOCKER-USER")]
+        self.assertFalse(any("ACCEPT" in rule for rule in ipv4_rules))
+        self.assertTrue(any("DROP" in rule and "2053" in rule for rule in ipv4_rules))
+        self.assertTrue(any("DROP" in rule and "8080" in rule
+                            for rule in self.runner.rules[("ip6tables", "INPUT")]))
+
+    def test_add_is_idempotent_and_startup_reconciliation_restores_rules(self):
+        self.adapter.add_docker("x-ui", 2053, "59.39.212.56")
+        first_count = sum(len(items) for items in self.runner.rules.values())
+        self.adapter.add_docker("x-ui", 2053, "59.39.212.56")
+        second_count = sum(len(items) for items in self.runner.rules.values())
+        self.assertEqual(first_count, second_count)
+
+        # Simulate Docker rebuilding its chains while the durable ledger stays.
+        for items in self.runner.rules.values():
+            items.clear()
+        restored = self.adapter.reconcile_docker_rules()
+        self.assertGreater(restored, 0)
+        self.assertTrue(any("DROP" in rule for rule in self.runner.rules[("iptables", "DOCKER-USER")]))
+        self.assertTrue(any("ACCEPT" in rule for rule in self.runner.rules[("iptables", "DOCKER-USER")]))
+
+    def test_delete_all_with_empty_ledger_still_installs_guard(self):
+        self.adapter.delete_all_docker("x-ui", 2053)
+        rules = self.runner.rules[("iptables", "DOCKER-USER")]
+        self.assertTrue(any("DROP" in rule and "2053" in rule for rule in rules))
+        self.assertFalse(any("ACCEPT" in rule for rule in rules))
 
 
 if __name__ == "__main__":

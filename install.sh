@@ -53,54 +53,17 @@ if [[ "${PKG}" == "apt" ]]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get install -y python3 ca-certificates curl
-    apt-get install -y ufw
+    apt-get install -y ufw iptables
 else
     dnf install -y python3 firewalld iptables ip6tables curl ca-certificates
     systemctl enable --now firewalld
 fi
 
-# Install the official upstream ufw-docker helper only when Docker ports are
-# configured. Its `allow` command is not used by the service because upstream
-# allow creates a from-any rule; the service writes source-restricted UFW route
-# rules itself. ufw-docker supplies/checks the Docker-to-UFW forwarding hook.
-if [[ "${PLATFORM}" == "ubuntu" ]]; then
-    if [[ -f "${ENV_FILE}" ]] && grep -qE '^PIM_DOCKER_PORTS[[:space:]]*=' "${ENV_FILE}"; then
-        # An explicitly empty value in the administrator's env file means the
-        # Docker scope is disabled; do not fall back to the sample template.
-        DOCKER_PORTS="$(sed -n 's/^PIM_DOCKER_PORTS[[:space:]]*=[[:space:]]*//p' "${ENV_FILE}" | tail -n1 | tr -d '[:space:]')"
-    else
-        DOCKER_PORTS="$(sed -n 's/^PIM_DOCKER_PORTS[[:space:]]*=[[:space:]]*//p' "${PROJECT_DIR}/config/port-ip-manager.def.env" | tail -n1 | tr -d '[:space:]')"
-    fi
-    if [[ -n "${DOCKER_PORTS}" ]]; then
-        if ! command -v docker >/dev/null 2>&1; then
-            warn "PIM_DOCKER_PORTS is configured, but Docker CLI is not installed. Docker requests will fail until Docker is installed."
-        fi
-        if ! command -v ufw-docker >/dev/null 2>&1; then
-            log "Installing the upstream ufw-docker helper into /usr/local/sbin/ufw-docker"
-            curl --fail --location --silent --show-error \
-                https://raw.githubusercontent.com/chaifeng/ufw-docker/master/ufw-docker \
-                -o /usr/local/sbin/ufw-docker
-            chmod 0755 /usr/local/sbin/ufw-docker
-        fi
-        if ! ufw-docker check >/dev/null 2>&1; then
-            if [[ "${PIM_INSTALL_UFW_DOCKER:-0}" == "1" ]]; then
-                log "Applying ufw-docker integration (backs up and updates UFW after.rules files)."
-                ufw-docker install
-            elif [[ -t 0 ]]; then
-                printf '\nufw-docker integration is not installed. It updates UFW after.rules/after6.rules.\n'
-                read -r -p "Apply ufw-docker integration now? [y/N] " answer
-                if [[ "${answer}" =~ ^[Yy]$ ]]; then
-                    ufw-docker install
-                else
-                    warn "Skipped ufw-docker integration. Docker operations will fail until it is installed."
-                fi
-            else
-                warn "ufw-docker integration is not installed. Review its changes, then run: ufw-docker install"
-            fi
-        else
-            log "ufw-docker integration check passed."
-        fi
-    fi
+# Ubuntu Docker rules are managed directly through Docker's DOCKER-USER hook.
+# No ufw-docker helper or UFW after.rules/after6.rules mutation is required.
+# The adapter fails closed if Docker has not created the expected chain.
+if [[ "${PLATFORM}" == "ubuntu" ]] && ! command -v docker >/dev/null 2>&1; then
+    warn "Docker CLI is not installed. Host-port management remains available; Docker requests will fail until Docker is installed."
 fi
 
 # Copy application code.

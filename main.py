@@ -26,7 +26,7 @@ from adapters.common import FirewallError
 
 
 class PortIpRequestHandler(BaseHTTPRequestHandler):
-    server_version = "PortIPManager/2.0"
+    server_version = "PortIPManager/2.1"
     sys_version = ""
 
     def log_message(self, fmt: str, *args) -> None:
@@ -53,14 +53,14 @@ class PortIpRequestHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
 
         if parsed.path != "/":
-            self._send_json(404, {"ok": False, "error": "not_found"})
+            self._send_json(404, {"result": "failure"})
             return
 
         try:
             params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=False,
                               max_num_fields=config.max_query_fields)
         except ValueError:
-            self._send_json(400, {"ok": False, "error": "invalid_query"})
+            self._send_json(400, {"result": "failure"})
             return
 
         # Reject duplicates for every configured field. This avoids ambiguity
@@ -68,24 +68,20 @@ class PortIpRequestHandler(BaseHTTPRequestHandler):
         field_names = config.parameter_names
         for logical_name, actual_name in field_names.items():
             if len(params.get(actual_name, [])) > 1:
-                self._send_json(400, {"ok": False, "error": f"duplicate_parameter_{logical_name}"})
+                self._send_json(400, {"result": "failure"})
                 return
 
         supplied_password = params.get(config.password_param, [""])[0]
         if not supplied_password:
-            self._send_json(401, {"ok": False, "error": "password_required"})
+            self._send_json(401, {"result": "failure"})
             return
 
         authenticated, wait_seconds = guard.authenticate(peer, supplied_password, config.password)
         if not authenticated:
             if wait_seconds > 0:
-                self._send_json(429, {
-                    "ok": False,
-                    "error": "authentication_failed_or_locked",
-                    "retry_after_seconds": wait_seconds,
-                })
+                self._send_json(429, {"result": "failure"})
             else:
-                self._send_json(401, {"ok": False, "error": "authentication_failed"})
+                self._send_json(401, {"result": "failure"})
             return
 
         try:
@@ -96,24 +92,25 @@ class PortIpRequestHandler(BaseHTTPRequestHandler):
                 request.action, request.scope, request.port,
                 request.container or "-", request.ip or "-", peer, result,
             )
-            self._send_json(200, {"ok": True, **result})
+            self._send_json(200, {"result": "success"})
         except RequestError as exc:
-            self._send_json(exc.status_code, {"ok": False, "error": exc.code, "detail": str(exc)})
-        except FirewallError as exc:
+            logging.warning("invalid request peer=%s code=%s", peer, exc.code)
+            self._send_json(exc.status_code, {"result": "failure"})
+        except FirewallError:
             logging.exception("firewall operation failed peer=%s", peer)
-            self._send_json(502, {"ok": False, "error": "firewall_operation_failed", "detail": str(exc)})
+            self._send_json(502, {"result": "failure"})
         except Exception:
             logging.exception("unhandled request failure peer=%s", peer)
-            self._send_json(500, {"ok": False, "error": "internal_error"})
+            self._send_json(500, {"result": "failure"})
 
     def do_POST(self) -> None:  # noqa: N802
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+        self._send_json(405, {"result": "failure"})
 
     def do_PUT(self) -> None:  # noqa: N802
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+        self._send_json(405, {"result": "failure"})
 
     def do_DELETE(self) -> None:  # noqa: N802
-        self._send_json(405, {"ok": False, "error": "method_not_allowed"})
+        self._send_json(405, {"result": "failure"})
 
 
 class PortIpHTTPServer(ThreadingHTTPServer):
@@ -126,6 +123,13 @@ class PortIpHTTPServer(ThreadingHTTPServer):
         self.config = config
         self.auth_guard = AuthGuard(config.error_delays)
         adapter = create_adapter(config)
+        # Docker recreates its forwarding chains when the daemon starts. Restore
+        # only this service's ledgered rules before the HTTP listener is used.
+        reconcile = getattr(adapter, "reconcile_docker_rules", None)
+        if callable(reconcile):
+            restored = reconcile()
+            if restored:
+                logging.info("restored_docker_firewall_rules=%s", restored)
         self.dispatcher = Dispatcher(config, adapter)
 
 

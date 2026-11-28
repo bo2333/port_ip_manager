@@ -30,6 +30,11 @@ class DockerEndpoint:
     container_port: int
     protocol: str
     address: str
+    # Published host bindings are retained for IPv6 userland-proxy protection.
+    # Each item is (host_ip, host_port); wildcard IPv6 bindings are represented
+    # by "::" and are filtered at the host INPUT hook when no routed IPv6
+    # container address exists.
+    published_bindings: tuple[tuple[str, int], ...] = ()
 
 
 class CommandRunner:
@@ -64,12 +69,12 @@ class DockerDiscovery:
             item = document[0]
             container_id = str(item["Id"])
             name = str(item.get("Name", "")).lstrip("/") or container
-            network_map = item.get("NetworkSettings", {}).get("Networks", {})
+            network_map = item.get("NetworkSettings", {}).get("Networks", {}) or {}
             ports = item.get("NetworkSettings", {}).get("Ports", {}) or {}
         except (ValueError, KeyError, TypeError, IndexError) as exc:
             raise FirewallError("Docker inspect returned an invalid container description") from exc
 
-        found_protocols: set[str] = set()
+        published_by_protocol: dict[str, list[tuple[str, int]]] = {}
         for key, bindings in ports.items():
             try:
                 internal_text, protocol = key.split("/", 1)
@@ -79,10 +84,28 @@ class DockerDiscovery:
             if internal_port != port or protocol not in {"tcp", "udp"}:
                 continue
             # A null binding means the port is not published to the host.
-            if isinstance(bindings, list) and bindings:
-                found_protocols.add(protocol)
+            if not isinstance(bindings, list) or not bindings:
+                continue
+            published: list[tuple[str, int]] = []
+            for binding in bindings:
+                if not isinstance(binding, dict):
+                    continue
+                host_ip = str(binding.get("HostIp") or "0.0.0.0")
+                try:
+                    host_port = int(binding.get("HostPort", ""))
+                    # Validate non-wildcard addresses but preserve Docker's
+                    # wildcard literals for family detection.
+                    if host_ip not in {"0.0.0.0", "::"}:
+                        host_ip = str(ipaddress.ip_address(host_ip))
+                    if not 1 <= host_port <= 65535:
+                        continue
+                except (ValueError, TypeError):
+                    continue
+                published.append((host_ip, host_port))
+            if published:
+                published_by_protocol[protocol] = published
 
-        if not found_protocols:
+        if not published_by_protocol:
             raise FirewallError(
                 f"Container {name!r} has no published TCP/UDP mapping for internal port {port}"
             )
@@ -97,8 +120,11 @@ class DockerDiscovery:
                     normalized = str(ipaddress.ip_address(address))
                 except ValueError:
                     continue
-                for protocol in sorted(found_protocols):
-                    endpoints.append(DockerEndpoint(container_id, name, port, protocol, normalized))
+                for protocol in sorted(published_by_protocol):
+                    endpoints.append(DockerEndpoint(
+                        container_id, name, port, protocol, normalized,
+                        tuple(published_by_protocol[protocol]),
+                    ))
         if not endpoints:
             raise FirewallError(f"Container {name!r} has no usable IPv4/IPv6 network address")
         return endpoints
@@ -114,7 +140,9 @@ class DockerRuleLedger:
         try:
             with self.path.open("r", encoding="utf-8") as stream:
                 value = json.load(stream)
-            return value if isinstance(value, list) else []
+            if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+                raise FirewallError(f"Docker rule ledger has an invalid format: {self.path}")
+            return value
         except FileNotFoundError:
             return []
         except (OSError, json.JSONDecodeError):
@@ -140,10 +168,16 @@ class DockerRuleLedger:
     def add(self, record: dict) -> None:
         with self._lock:
             records = self._load()
-            identity = (record["container_id"], record["port"], record["source"],
-                        record["destination"], record["protocol"])
-            if not any((r.get("container_id"), r.get("port"), r.get("source"),
-                        r.get("destination"), r.get("protocol")) == identity for r in records):
+            kind = record.get("kind", "legacy" if record.get("delete_args") else "allow")
+            identity = (kind, record["container_id"], record["port"],
+                        record.get("source"),
+                        None if kind in {"proxy_guard", "proxy_allow"} else record.get("destination"),
+                        record.get("protocol"), record.get("host_port"), record.get("host_ip"))
+            if not any((r.get("kind", "legacy" if r.get("delete_args") else "allow"),
+                        r.get("container_id"), r.get("port"), r.get("source"),
+                        None if r.get("kind") in {"proxy_guard", "proxy_allow"} else r.get("destination"),
+                        r.get("protocol"), r.get("host_port"), r.get("host_ip")) == identity
+                       for r in records):
                 records.append(record)
                 self._save(records)
 
@@ -162,6 +196,21 @@ class DockerRuleLedger:
             if selected:
                 self._save(remaining)
             return selected
+
+    def remove_records(self, selected: list[dict]) -> None:
+        """Remove exact records only after their firewall rules are verified absent."""
+        if not selected:
+            return
+        with self._lock:
+            records = self._load()
+            remaining = list(records)
+            for item in selected:
+                try:
+                    remaining.remove(item)
+                except ValueError:
+                    continue
+            if len(remaining) != len(records):
+                self._save(remaining)
 
     def records(self) -> list[dict]:
         with self._lock:
